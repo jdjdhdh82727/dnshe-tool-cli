@@ -1,0 +1,5 @@
+dnshe-tool
+dnshe-tool.exe
+*.out
+.env
+config.json

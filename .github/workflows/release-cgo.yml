@@ -1,0 +1,137 @@
+name: Release (CGO)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+      github_token:
+        description: "GitHub token with contents:write permission (for gh release)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install cross-compilers (Linux, Windows, macOS o64-clang)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            gcc-mingw-w64-x86-64 \
+            clang \
+            lld \
+            llvm \
+            patch \
+            libssl-dev \
+            make \
+            xz-utils \
+            zip
+
+          # Install osxcross / o64-clang toolchain if available from apt or release mirror
+          if ! command -v o64-clang >/dev/null 2>&1; then
+            echo "Installing o64-clang / osxcross toolchain..."
+            git clone --depth 1 https://github.com/tpoechtrager/osxcross.git /tmp/osxcross
+            if [ -n "${OSXCROSS_SDK_URL:-}" ]; then
+              curl -fsSL "$OSXCROSS_SDK_URL" -o /tmp/osxcross/tarballs/MacOSX.sdk.tar.xz
+              UNATTENDED=1 /tmp/osxcross/build.sh
+              export PATH="/tmp/osxcross/target/bin:$PATH"
+            else
+              echo "::warning::OSXCROSS_SDK_URL not set; macOS CGO builds require an Apple SDK tarball (o64-clang)."
+            fi
+          fi
+
+      - name: Build CGO binaries and archives
+        env:
+          CGO_ENABLED: 1
+          DIST_DIR: dist
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIST_DIR"
+
+          build_target() {
+            local goos="$1"
+            local goarch="$2"
+            local cc_bin="$3"
+            local ext="$4"
+            local pkg_name="dnshe-tool_${TAG}_${goos}_${goarch}"
+            local stage_dir="$DIST_DIR/$pkg_name"
+            local bin_path="$stage_dir/dnshe-tool${ext}"
+
+            mkdir -p "$stage_dir"
+
+            if [ "$goos" = "darwin" ] && ! command -v "$cc_bin" >/dev/null 2>&1; then
+              echo "::warning::Skipping ${goos}/${goarch} (${cc_bin} not available without Apple SDK)."
+              rm -rf "$stage_dir"
+              return 0
+            fi
+
+            echo "Building ${goos}/${goarch} with CC=${cc_bin}..."
+            GOOS="$goos" GOARCH="$goarch" CC="$cc_bin" \
+              go build -trimpath -ldflags="-s -w" -o "$bin_path" main.go
+
+            if [ "$goos" = "windows" ]; then
+              (cd "$DIST_DIR" && zip -r "${pkg_name}.zip" "$pkg_name")
+            else
+              tar -C "$DIST_DIR" -czf "$DIST_DIR/${pkg_name}.tar.gz" "$pkg_name"
+            fi
+            rm -rf "$stage_dir"
+          }
+
+          # Linux
+          build_target linux amd64 gcc ""
+          build_target linux arm64 aarch64-linux-gnu-gcc ""
+
+          # Windows
+          build_target windows amd64 x86_64-w64-mingw32-gcc ".exe"
+
+          # macOS (Darwin) via o64-clang / oa64-clang
+          build_target darwin amd64 o64-clang ""
+          build_target darwin arm64 oa64-clang ""
+
+      - name: Generate SHA256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          files=(*.tar.gz *.zip)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release archives were generated." >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release using gh CLI
+        env:
+          GH_TOKEN: ${{ inputs.github_token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh --version
+          if gh release view "$TAG" --repo "jdjdhdh82727/dnshe-tool-cli" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
+              --repo "jdjdhdh82727/dnshe-tool-cli" \
+              --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
+              --repo "jdjdhdh82727/dnshe-tool-cli" \
+              --title "dnshe-tool ${TAG}" \
+              --generate-notes
+          fi
